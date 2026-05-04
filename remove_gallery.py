@@ -69,6 +69,11 @@ class DetectionConfig:
     min_final_area_ratio: float = 0.25
     debug: bool = False
 
+    # Deep Content Cropping
+    enable_deep_crop: bool = True
+    inner_content_threshold: float = 0.45
+    padding_px: int = 5
+
     def validate(self) -> None:
         if self.detection_threshold < 0:
             raise ValueError("detection_threshold must be zero or greater")
@@ -159,6 +164,25 @@ def clamp_box(box: tuple[int, int, int, int], width: int, height: int) -> tuple[
     return x1, y1, x2, y2
 
 
+def trim_auto_margins(image: np.ndarray, threshold: int = 240) -> tuple[int, int, int, int]:
+    """Find the bounding box of non-uniform margins (e.g., white or black bars)."""
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    
+    # Detect dark margins
+    _, dark_thresh = cv2.threshold(gray, 20, 255, cv2.THRESH_BINARY)
+    # Detect light margins
+    _, light_thresh = cv2.threshold(gray, 235, 255, cv2.THRESH_BINARY_INV)
+    
+    combined = cv2.bitwise_and(dark_thresh, light_thresh)
+    coords = cv2.findNonZero(combined)
+    
+    if coords is None:
+        return 0, 0, image.shape[1], image.shape[0]
+        
+    x, y, w, h = cv2.boundingRect(coords)
+    return x, y, x + w, y + h
+
+
 def rectangle_centrality(box: tuple[int, int, int, int], width: int, height: int) -> float:
     x1, y1, x2, y2 = box
     center_x = (x1 + x2) / 2
@@ -240,6 +264,48 @@ def detect_shared_content_rectangle(
         return best_box, best_score
 
     return None, best_score
+
+
+def detect_inner_content_box(
+    image: np.ndarray,
+    config: DetectionConfig,
+) -> tuple[int, int, int, int] | None:
+    """Perform a second pass to find the tightest content rectangle within a cleaned image."""
+    height, width = image.shape[:2]
+    gray = preprocess_gray(image)
+    edges = make_edges(gray, config)
+    
+    # Close small gaps to find solid content blocks
+    close_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (25, 25))
+    closed = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, close_kernel, iterations=1)
+    
+    contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    
+    best_inner_box = None
+    max_area = 0
+    
+    for contour in contours:
+        x, y, w, h = cv2.boundingRect(contour)
+        area = w * h
+        area_ratio = area / (width * height)
+        
+        # We look for a large central rectangle that is not the full frame
+        if area_ratio > 0.40 and area_ratio < 0.99:
+            if area > max_area:
+                # Add some padding back
+                best_inner_box = clamp_box(
+                    (
+                        x - config.padding_px,
+                        y - config.padding_px,
+                        x + w + config.padding_px,
+                        y + h + config.padding_px,
+                    ),
+                    width,
+                    height,
+                )
+                max_area = area
+                
+    return best_inner_box
 
 
 def find_runs(active: np.ndarray) -> list[tuple[int, int]]:
@@ -547,6 +613,34 @@ def choose_crop_box(image: np.ndarray, config: DetectionConfig) -> CropResult:
     else:
         crop_box = (0, 0, width, height)
         method = "no-safe-crop"
+
+    # --- Deep Content Cropping Pass ---
+    if config.enable_deep_crop and method not in ("no-shared-screen", "no-safe-crop"):
+        x1, y1, x2, y2 = crop_box
+        sub_image = image[y1:y2, x1:x2]
+        
+        if sub_image.size > 0:
+            # 1. Trim margins (white/black bars)
+            m_x1, m_y1, m_x2, m_y2 = trim_auto_margins(sub_image)
+            
+            # 2. Detect inner content box within the trimmed sub-image
+            trimmed_sub = sub_image[m_y1:m_y2, m_x1:m_x2]
+            inner_box = detect_inner_content_box(trimmed_sub, config)
+            
+            if inner_box:
+                ix1, iy1, ix2, iy2 = inner_box
+                # Map back to global coordinates
+                final_x1 = x1 + m_x1 + ix1
+                final_y1 = y1 + m_y1 + iy1
+                final_x2 = x1 + m_x1 + ix2
+                final_y2 = y1 + m_y1 + iy2
+                
+                crop_box = clamp_box((final_x1, final_y1, final_x2, final_y2), width, height)
+                method += "+deep-crop"
+            elif (m_x2 - m_x1) < sub_image.shape[1] or (m_y2 - m_y1) < sub_image.shape[0]:
+                # If only margins were found but no specific inner box
+                crop_box = clamp_box((x1 + m_x1, y1 + m_y1, x1 + m_x2, y1 + m_y2), width, height)
+                method += "+margin-trim"
 
     elapsed_ms = (time.perf_counter() - started) * 1000
     return CropResult(
